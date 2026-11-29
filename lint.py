@@ -54,16 +54,22 @@ def warn(msg):
 
 
 def latest_handoff(text):
-    """取最后一个形如「交接」的小节；没有就取文末 200 行。"""
+    """取「最新」的那一段交接：标题含「交接」的块里，块内时间戳最大的一个。
+    STATE 常见是新段在上、旧段在下面追加，按文件顺序取会取到最旧的那段。"""
     heads = [(m.start(), m.group(1).strip()) for m in HEAD_RE.finditer(text)]
-    picked = None
+    best, best_key = None, ("0000-00-00", "00:00")
     for pos, title in heads:
-        if "交接" in title:
-            picked = pos
-    if picked is not None:
-        nxt = [p for p, _ in heads if p > picked]
+        if "交接" not in title:
+            continue
+        nxt = [p for p, _ in heads if p > pos]
         end = nxt[0] if nxt else len(text)
-        return text[picked:end]
+        block = text[pos:end]
+        stamps = TS_RE.findall(block)
+        key = max(stamps) if stamps else ("0000-00-00", "00:00")
+        if key > best_key:
+            best, best_key = block, key
+    if best is not None:
+        return best
     return text[-20000:]
 
 
@@ -78,16 +84,27 @@ def check_structure(block):
 
 
 def check_monotonic(text):
+    """STATE 常见两种写法：新段在上（降序）或追加在文末（升序）。
+    只要整份文件是一个方向就放过，出现"回头"才算错。"""
     stamps = TS_RE.findall(text)
     if len(stamps) < 2:
         return warn("单调 · 时间戳少于两个，跳过")
+    ups = downs = 0
+    first_reverse = None
     prev = stamps[0]
-    bad = 0
     for cur in stamps[1:]:
-        if cur < prev:
-            bad += fail("单调 · 时间倒退：%s-%s 出现在 %s-%s 之后" % (cur[0], cur[1], prev[0], prev[1]))
+        if cur > prev:
+            ups += 1
+        elif cur < prev:
+            downs += 1
+            if first_reverse is None:
+                first_reverse = (cur, prev)
         prev = cur
-    return bad or ok("单调 · %d 个时间戳没有倒退" % len(stamps))
+    if ups and downs:
+        cur, prev = first_reverse
+        return fail("单调 · 时间有来回：%s-%s 之后又出现 %s-%s" % (prev[0], prev[1], cur[0], cur[1]))
+    direction = "降序（新段在上）" if downs else "升序（追加在文末）"
+    return ok("单调 · %d 个时间戳，%s，没有回头" % (len(stamps), direction))
 
 
 def check_local(text):
