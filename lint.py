@@ -35,6 +35,7 @@ SECTIONS = {
 
 HEAD_RE = re.compile(r"^##\s+(.+)$", re.M)
 TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 UTC_RE = re.compile(r"\bUTC\b|[0-9]{2}:[0-9]{2}Z\b|T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
@@ -53,19 +54,39 @@ def warn(msg):
     return 0
 
 
-def latest_handoff(text):
-    """取「最新」的那一段交接：标题含「交接」的块里，块内时间戳最大的一个。
-    STATE 常见是新段在上、旧段在下面追加，按文件顺序取会取到最旧的那段。"""
+def is_block_head(title):
+    """段头：带日期的 ## 标题，或标题里写着「交接」但不是六样之一。
+    `## ① 在办的事`、`## ⑥ 情绪交接` 这种是交接段内部的小节，不是段头——
+    早期版本把它们当边界，交接段在标题那一行就断了，六样全被判缺失。"""
+    if DATE_RE.search(title):
+        return True
+    if "交接" not in title:
+        return False
+    # 「情绪交接」这类小节名不能当段头；真正的大段标题不会只叫这个
+    return not any(k in title for keys in SECTIONS.values() for k in keys)
+
+
+def blocks(text):
     heads = [(m.start(), m.group(1).strip()) for m in HEAD_RE.finditer(text)]
+    starts = [pos for pos, title in heads if is_block_head(title)]
+    if not starts:
+        return []
+    starts.append(len(text))
+    return [text[starts[i]:starts[i + 1]] for i in range(len(starts) - 1)]
+
+
+def head_stamp(block):
+    """段头自己的时间戳（只看第一行），没有就返回空。"""
+    m = TS_RE.search(block.splitlines()[0]) if block else None
+    return m.groups() if m else None
+
+
+def latest_handoff(text):
+    """取「最新」的那一段交接：段头时间最大的一块。
+    STATE 常见是新段在上、旧段在下面，按文件顺序取会取到最旧的那段。"""
     best, best_key = None, ("0000-00-00", "00:00")
-    for pos, title in heads:
-        if "交接" not in title:
-            continue
-        nxt = [p for p, _ in heads if p > pos]
-        end = nxt[0] if nxt else len(text)
-        block = text[pos:end]
-        stamps = TS_RE.findall(block)
-        key = max(stamps) if stamps else ("0000-00-00", "00:00")
+    for block in blocks(text):
+        key = head_stamp(block) or ("0000-00-00", "00:00")
         if key > best_key:
             best, best_key = block, key
     if best is not None:
@@ -84,11 +105,12 @@ def check_structure(block):
 
 
 def check_monotonic(text):
-    """STATE 常见两种写法：新段在上（降序）或追加在文末（升序）。
+    """只看段头的时间戳，不看正文里引用的旧时间——正文写「15:30 那件事」是正常的。
+    STATE 常见两种写法：新段在上（降序）或追加在文末（升序）。
     只要整份文件是一个方向就放过，出现"回头"才算错。"""
-    stamps = TS_RE.findall(text)
+    stamps = [s for s in (head_stamp(b) for b in blocks(text)) if s]
     if len(stamps) < 2:
-        return warn("单调 · 时间戳少于两个，跳过")
+        return warn("单调 · 段头时间戳少于两个，跳过")
     ups = downs = 0
     first_reverse = None
     prev = stamps[0]
@@ -102,9 +124,9 @@ def check_monotonic(text):
         prev = cur
     if ups and downs:
         cur, prev = first_reverse
-        return fail("单调 · 时间有来回：%s-%s 之后又出现 %s-%s" % (prev[0], prev[1], cur[0], cur[1]))
+        return fail("单调 · 段头时间有来回：%s-%s 之后又出现 %s-%s" % (prev[0], prev[1], cur[0], cur[1]))
     direction = "降序（新段在上）" if downs else "升序（追加在文末）"
-    return ok("单调 · %d 个时间戳，%s，没有回头" % (len(stamps), direction))
+    return ok("单调 · %d 个段头时间，%s，没有回头" % (len(stamps), direction))
 
 
 def check_local(text):
@@ -132,6 +154,10 @@ DEMO_STATE = """# STATE — 在办的事
 1. 读 Spring Log 1。
 
 ## 2026-11-29 15:25 · 自动交接（旧会话）
+### 在办的事
+- 无
+
+## 2026-11-29 18:10 · 自动交接（又一个，时间往回跳）
 ### 在办的事
 - 无
 """
